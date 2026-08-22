@@ -1,0 +1,4 @@
+interface:
+  display_name: "合同修订"
+  short_description: "代表指定合同方完成原子化审查、Word 原生修订与批注"
+  default_prompt: "使用 $contract-redline 代表我方审查并直接修订这份 Word 合同。"

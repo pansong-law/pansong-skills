@@ -1,0 +1,28 @@
+.DS_Store
+Thumbs.db
+
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+.venv/
+venv/
+env/
+
+.idea/
+.vscode/
+
+*.tmp
+*.bak
+*.swp
+~$*.docx
+
+# Local secrets and environment overrides
+.env
+.env.*
+!.env.example
+
+# Local contract-redline profile, if redirected into the repository
+profile.json
