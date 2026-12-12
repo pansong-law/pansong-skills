@@ -46,7 +46,7 @@ class ProfileConfigTests(unittest.TestCase):
             self.command(
                 "init",
                 "--author",
-                "示例律师",
+                "张律师",
                 "--preferences",
                 "默认保留原版式",
             ).stdout
@@ -54,17 +54,17 @@ class ProfileConfigTests(unittest.TestCase):
         status = json.loads(self.command("status").stdout)
 
         self.assertTrue(initialized["initialized"])
-        self.assertEqual(status["default_author"], "示例律师")
+        self.assertEqual(status["default_author"], "张律师")
         self.assertEqual(status["preferences"], "默认保留原版式")
         self.assertEqual(self.profile_path.stat().st_mode & 0o777, 0o600)
 
     def test_existing_profile_requires_force_to_update(self) -> None:
-        self.command("init", "--author", "示例律师")
+        self.command("init", "--author", "张律师")
 
         rejected = self.command(
             "init",
             "--author",
-            "示例律师",
+            "李律师",
             check=False,
         )
         self.assertNotEqual(rejected.returncode, 0)
@@ -74,13 +74,13 @@ class ProfileConfigTests(unittest.TestCase):
             self.command(
                 "init",
                 "--author",
-                "示例律师",
+                "李律师",
                 "--preferences",
                 "无",
                 "--force",
             ).stdout
         )
-        self.assertEqual(updated["default_author"], "示例律师")
+        self.assertEqual(updated["default_author"], "李律师")
 
 
 if __name__ == "__main__":

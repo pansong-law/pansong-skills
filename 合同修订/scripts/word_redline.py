@@ -1155,52 +1155,21 @@ def enforce_auto_minimal_no_equivalent_rewrite(
     inspect_payload: dict[str, Any],
     resolved_indices: list[int],
     simulations: dict[int, dict[str, Any]],
-) -> None:
-    paragraphs = inspect_payload["paragraphs"]
+) -> list[dict[str, Any]]:
+    """Report edit extent without deciding whether a substantive change is allowed.
 
-    for index, op in enumerate(operations, start=1):
-        paragraph_index = resolved_indices[index - 1]
-        paragraph_text_value = paragraphs[paragraph_index - 1]["text"]
-        if isinstance(op, ReplaceTextOp):
-            coverage = len(op.old_text) / max(len(paragraph_text_value), 1)
-            metrics = text_change_metrics(op.old_text, op.new_text)
-            if (
-                coverage >= 0.7
-                and metrics["original_changed_chars"] > 1
-                and metrics["replacement_changed_chars"] > 0
-                and metrics["similarity"] < 0.65
-            ):
-                fail(
-                    f"第 {index} 个 replace_text 实质覆盖大部分句段，auto_minimal 视为等价整段重写。",
-                    extra={
-                        "paragraph_index": paragraph_index,
-                        "old_text_coverage": round(coverage, 4),
-                        "similarity": round(metrics["similarity"], 4),
-                        "suggestion": "仅保留必要的短语级差异；如用户明确要求重写，使用经授权的 interactive。",
-                    },
-                )
-
-    for paragraph_index, simulation in simulations.items():
-        metrics = text_change_metrics(
-            simulation["original_text"],
-            simulation["final_text"],
-        )
-        if (
-            metrics["original_coverage"] >= 0.7
-            and metrics["original_changed_chars"] > 1
-            and metrics["replacement_changed_chars"] > 0
-            and metrics["similarity"] < 0.65
-        ):
-            fail(
-                "同段多条 operation 组合后形成等价整段重写，auto_minimal 已拒绝。",
-                extra={
-                    "paragraph_index": paragraph_index,
-                    "operation_indices": simulation["operation_indices"],
-                    "original_coverage": round(metrics["original_coverage"], 4),
-                    "similarity": round(metrics["similarity"], 4),
-                    "suggestion": "删除整体替换方案，只保留必要的短语级差异。",
-                },
-            )
+    Keep this entry point for callers using the shared engine. Atomicity,
+    stable anchors, business parameters and OOXML safety are checked separately.
+    Coverage and similarity are review information, never rejection criteria.
+    """
+    return [
+        {
+            "paragraph_index": paragraph_index,
+            "operation_indices": simulation["operation_indices"],
+            **text_change_metrics(simulation["original_text"], simulation["final_text"]),
+        }
+        for paragraph_index, simulation in sorted(simulations.items())
+    ]
 
 
 def enforce_auto_minimal_comment_discipline(
@@ -1483,6 +1452,80 @@ def build_timestamp_factory(
         return current.isoformat(timespec="seconds")
 
     return timestamp_factory, generated
+
+
+def timestamp_records_from_roots(
+    document_root: ET.Element,
+    comments_root: ET.Element | None,
+) -> list[dict[str, str]]:
+    records: list[dict[str, str]] = []
+    for node in document_root.iter():
+        local_name = node.tag.rsplit("}", 1)[-1]
+        if local_name in TRACKED_CHANGE_LOCAL_NAMES:
+            records.append({
+                "kind": f"revision:{local_name}",
+                "id": node.attrib.get(w_tag("id"), ""),
+                "author": node.attrib.get(w_tag("author"), ""),
+                "date": node.attrib.get(w_tag("date"), ""),
+            })
+    if comments_root is not None:
+        for node in comments_root.findall("w:comment", W_NS):
+            records.append({
+                "kind": "comment",
+                "id": node.attrib.get(w_tag("id"), ""),
+                "author": node.attrib.get(w_tag("author"), ""),
+                "date": node.attrib.get(w_tag("date"), ""),
+            })
+    return records
+
+
+def read_timestamp_records(docx_path: Path) -> list[dict[str, str]]:
+    ensure_docx(docx_path)
+    with ZipFile(docx_path) as archive:
+        document_root = ET.fromstring(archive.read("word/document.xml"))
+        comments_root = (
+            ET.fromstring(archive.read("word/comments.xml"))
+            if "word/comments.xml" in archive.namelist() else None
+        )
+    return timestamp_records_from_roots(document_root, comments_root)
+
+
+def timestamp_key(record: dict[str, str]) -> tuple[str, str]:
+    return record["kind"], record["id"]
+
+
+def timestamp_spacing_diagnostics(
+    records: list[dict[str, str]],
+    *,
+    scope: str,
+) -> dict[str, Any]:
+    parsed: list[dt.datetime] = []
+    invalid_count = 0
+    for record in records:
+        try:
+            value = dt.datetime.fromisoformat(record["date"].replace("Z", "+00:00"))
+            if value.tzinfo is None or value.utcoffset() is None:
+                raise ValueError("timestamp has no timezone")
+            parsed.append(value)
+        except ValueError:
+            invalid_count += 1
+    # Word displays whole seconds; distinct microseconds do not establish spacing.
+    seconds = sorted(value.astimezone(LOCAL_TZ).replace(microsecond=0) for value in parsed)
+    gaps = [(later - earlier).total_seconds() for earlier, later in zip(seconds, seconds[1:])]
+    collision_count = len(seconds) - len(set(seconds))
+    min_gap = min(gaps) if gaps else None
+    return {
+        "timestamp_scope": scope,
+        "timestamp_scope_records": len(records),
+        "timestamp_scope_unique_seconds": len(set(seconds)),
+        "timestamp_second_collision_count": collision_count,
+        "timestamp_min_gap_seconds": min_gap,
+        "timestamp_span_seconds": (seconds[-1] - seconds[0]).total_seconds() if seconds else 0,
+        "timestamp_spacing_ok": invalid_count == 0 and collision_count == 0 and (min_gap is None or min_gap >= 30),
+        "timestamp_scope_invalid_count": invalid_count,
+        "timestamp_scope_timezone_ok": invalid_count == 0 and all(value.utcoffset() == dt.timedelta(hours=8) for value in parsed),
+        "timestamp_scope_future_count": sum(value > dt.datetime.now(LOCAL_TZ) + dt.timedelta(seconds=5) for value in parsed),
+    }
 
 
 def next_revision_id(root: ET.Element) -> int:
@@ -2352,7 +2395,7 @@ def replace_paragraph_with_diff(
     *,
     start_revision_id: int,
     author: str,
-    timestamp: str,
+    timestamp_factory: Any,
 ) -> int:
     ppr = paragraph.find("w:pPr", W_NS)
     preserved_ppr = deepcopy(ppr) if ppr is not None else None
@@ -2381,7 +2424,7 @@ def replace_paragraph_with_diff(
                         revision_type="del",
                         revision_id=revision_id,
                         author=author,
-                        timestamp=timestamp,
+                        timestamp=timestamp_factory(),
                     )
                 )
                 revision_id += 1
@@ -2395,7 +2438,7 @@ def replace_paragraph_with_diff(
                         revision_type="ins",
                         revision_id=revision_id,
                         author=author,
-                        timestamp=timestamp,
+                        timestamp=timestamp_factory(),
                     )
                 )
                 revision_id += 1
@@ -2686,7 +2729,7 @@ def apply_paragraph_redlines(docx_path: Path, ops: list[ReplaceParagraphOp], *, 
             op.new_text,
             start_revision_id=revision_id,
             author=author,
-            timestamp=timestamp_factory(),
+            timestamp_factory=timestamp_factory,
         )
         summary.append(
             {
@@ -2760,6 +2803,7 @@ def apply_plan(plan_path: str | None) -> dict[str, Any]:
         inspect_payload,
         resolved_indices,
     )
+    paragraph_changes: list[dict[str, Any]] = []
     if review_policy == "auto_minimal":
         enforce_auto_minimal_comment_discipline(
             operations,
@@ -2767,7 +2811,7 @@ def apply_plan(plan_path: str | None) -> dict[str, Any]:
             resolved_indices,
             profile=profile,
         )
-        enforce_auto_minimal_no_equivalent_rewrite(
+        paragraph_changes = enforce_auto_minimal_no_equivalent_rewrite(
             operations,
             inspect_payload,
             resolved_indices,
@@ -2795,6 +2839,7 @@ def apply_plan(plan_path: str | None) -> dict[str, Any]:
         if review_policy == "auto_minimal"
         else {"review_policy": review_policy}
     )
+    minimality_budget["paragraph_changes"] = paragraph_changes
     text_preview = build_text_preview(simulations)
 
     requested_in_place = plan.get("in_place")
@@ -2892,7 +2937,7 @@ def apply_plan(plan_path: str | None) -> dict[str, Any]:
             ),
         )
 
-        verify_payload = verify_docx(staged_output)
+        verify_payload = verify_docx(staged_output, baseline=source)
         revision_delta = verify_payload["total_revisions"] - pre_verify["total_revisions"]
         comment_delta = verify_payload["comments"] - pre_verify["comments"]
         expected_revisions = expected_revision_count(summary)
@@ -2921,6 +2966,22 @@ def apply_plan(plan_path: str | None) -> dict[str, Any]:
             fail("批注锚点或关系不完整，已取消写回原文件。")
         if expected_comments and not verify_payload["package_default_namespaces_ok"]:
             fail("批注相关 OPC 包命名空间不兼容，已取消写回原文件。")
+        if not verify_payload["existing_timestamp_metadata_unchanged"]:
+            fail("既有修订或批注的作者、时间记录被改动，已取消写回原文件。")
+        if not verify_payload["timestamp_spacing_ok"] or not verify_payload["timestamp_scope_timezone_ok"]:
+            fail(
+                "新增修订或批注的时间未通过秒级自然间隔校验，已取消写回原文件。",
+                extra={"timestamp_check": {key: value for key, value in verify_payload.items() if key.startswith("timestamp_")}},
+            )
+        original_timestamp_keys = {timestamp_key(record) for record in read_timestamp_records(source)}
+        stored_dates = sorted(
+            record["date"] for record in read_timestamp_records(staged_output)
+            if timestamp_key(record) not in original_timestamp_keys
+        )
+        if stored_dates != sorted(value.isoformat(timespec="seconds") for value in timestamps):
+            fail("实际写入的时间与生成器记录不一致，已取消写回原文件。")
+        verify_payload["new_timestamp_spacing_ok"] = True
+        verify_payload["stored_timestamps_match_generated"] = True
 
         os.replace(staged_output, output)
         committed = True
@@ -3034,7 +3095,12 @@ def preflight_plan(plan_path: str | None) -> dict[str, Any]:
         }
 
 
-def verify_docx(docx_path: Path) -> dict[str, Any]:
+def verify_docx(
+    docx_path: Path,
+    *,
+    baseline: Path | None = None,
+    timestamp_author: str | None = None,
+) -> dict[str, Any]:
     ensure_docx(docx_path)
     try:
         with ZipFile(docx_path) as zf:
@@ -3092,6 +3158,27 @@ def verify_docx(docx_path: Path) -> dict[str, Any]:
         if comments_root is not None
         else []
     )
+    all_timestamp_records = timestamp_records_from_roots(document_root, comments_root)
+    selected_timestamp_records = all_timestamp_records
+    timestamp_scope = "all_records"
+    existing_timestamp_metadata_unchanged = None
+    if baseline is not None:
+        baseline_records = read_timestamp_records(baseline)
+        baseline_keys = {timestamp_key(record) for record in baseline_records}
+        current_by_key = {timestamp_key(record): record for record in all_timestamp_records}
+        existing_timestamp_metadata_unchanged = all(
+            current_by_key.get(timestamp_key(record)) == record for record in baseline_records
+        )
+        selected_timestamp_records = [
+            record for record in all_timestamp_records if timestamp_key(record) not in baseline_keys
+        ]
+        timestamp_scope = "new_records"
+    elif timestamp_author is not None:
+        selected_timestamp_records = [
+            record for record in all_timestamp_records if record["author"] == timestamp_author
+        ]
+        timestamp_scope = "author_records"
+    timestamp_diagnostics = timestamp_spacing_diagnostics(selected_timestamp_records, scope=timestamp_scope)
     authors = sorted(
         {
             node.attrib.get(w_tag("author"), "")
@@ -3174,7 +3261,9 @@ def verify_docx(docx_path: Path) -> dict[str, Any]:
             )
         )
     comment_links_ok = (
-        comment_ids == range_start_ids == range_end_ids == reference_ids
+        comment_ids == reference_ids
+        and range_start_ids == range_end_ids
+        and range_start_ids <= reference_ids
         and comments_relationship_ok
         and comments_content_type_ok
     )
@@ -3225,6 +3314,8 @@ def verify_docx(docx_path: Path) -> dict[str, Any]:
         "zip_integrity_ok": bad_entry is None,
         "zip_bad_entry": bad_entry,
         "xml_integrity_ok": xml_integrity_ok,
+        "existing_timestamp_metadata_unchanged": existing_timestamp_metadata_unchanged,
+        **timestamp_diagnostics,
     }
 
 
@@ -3251,6 +3342,10 @@ def build_parser() -> argparse.ArgumentParser:
 
     verify_parser = sub.add_parser("verify", help="校验 docx 是否含修订标记")
     verify_parser.add_argument("--source", required=True, help="要校验的 docx 路径")
+    timestamp_scope_group = verify_parser.add_mutually_exclusive_group()
+    timestamp_scope_group.add_argument("--baseline", help="修订前副本，仅校验本次新增记录的时间间隔")
+    timestamp_scope_group.add_argument("--author", help="仅校验指定作者的时间间隔")
+    verify_parser.add_argument("--require-natural-interval", action="store_true", help="秒级时间重复、间隔不足30秒或时区不符时返回失败")
     return parser
 
 
@@ -3273,7 +3368,17 @@ def main(*, profile: str = "contract") -> None:
         elif args.command == "preflight":
             payload = preflight_plan(args.plan)
         elif args.command == "verify":
-            payload = verify_docx(Path(args.source))
+            payload = verify_docx(
+                Path(args.source),
+                baseline=Path(args.baseline) if args.baseline else None,
+                timestamp_author=args.author,
+            )
+            if args.require_natural_interval and (
+                not payload["timestamp_spacing_ok"]
+                or not payload["timestamp_scope_timezone_ok"]
+                or payload["existing_timestamp_metadata_unchanged"] is False
+            ):
+                fail("修订时间未通过秒级自然间隔或既有记录保护校验。", extra={"verify": payload})
         else:
             parser.error(f"未知命令: {args.command}")
             return

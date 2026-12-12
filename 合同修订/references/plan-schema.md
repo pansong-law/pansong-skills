@@ -9,7 +9,7 @@
   "source": "/path/to/contract.docx",
   "document_kind": "contract",
   "review_policy": "auto_minimal",
-  "author": "示例律师",
+  "author": "张律师",
   "start_time": "2026-08-04T09:30:00+08:00",
   "time_step_seconds": 90,
   "operations": []
@@ -79,15 +79,15 @@
 
 - `risk_id`：同一法律风险的多个原子 operation 使用同一个编号
 - `risk_category`：允许 `service_scope`、`payment`、`delivery_acceptance`、`liability`、`termination`、`dispute`、`confidentiality_data`、`intellectual_property`、`compliance`、`irrelevant_clause`、`commercial_confirmation`、`other_core`
-- `necessity`：具体说明不改会造成的履约、责任或救济后果，不写“更有利”“更完善”等空话
+- `necessity`：正文修改简要说明已有正文、附件或法律保护仍不足的具体原因、修改增加的实质保护，以及为何值得客户付出修改成本；同一风险的多条原子 operation 可复用同一判断。不要求逐项列举全部成本，不以“防止争议”“更明确”“更公平”“更对等”“更完善”替代具体理由。有利条款的风险批注说明保留条款的利益、法律风险及适用条件。涉及新增委托方义务或限缩其权利时，还须说明用户要求或实现其核心权利不可缺少的理由
 
-所有 `old_text`、`target_text`、`anchor_text` 必须来自修订前原文。自动任务不允许让后续 operation 依赖前一步新插入的文字作为锚点。
+所有 `old_text`、`target_text`、`anchor_text` 必须来自修订前原文。`auto_minimal` 模式不允许让后续 operation 依赖前一步新插入的文字作为锚点。
 
-脚本不仅逐条检查 operation，还会按段落模拟最终净文本。短段落整体换写、拆成多条 `replace_text` 的整段换写，以及 `insert` 加 `delete_text` 组合换写均会被视为等价整段重写并拒绝。
+脚本逐条检查 operation，并按段落模拟最终净文本。改动比例、相似度和修改数量只用于复核记录，不作为拒绝条件；短段落的必要修改或多个原子操作累计改动较大，均不能仅因此被拒绝。必要性由实质审查判断，执行层仍检查连续差异、稳定定位、事实参数和 OOXML 安全。`minimality_budget.paragraph_changes` 记录各段改动情况。不要把未变化文字包装进删除和插入来制造粗颗粒红线，也不要为避开改动比例而切换 `interactive`。
 
 同一目标文字在段落内出现多次时，必须显式填写 `occurrence`，并提供包含目标位置的 `paragraph_hint`。两者既可写在 operation 顶层，也可写入 `locator`；同一计划应保持一种写法。脚本会核对所选 occurrence 是否实际落在 hint 范围内；`paragraph_hint` 还应避开同批次前序 operation 会删除或改写的文字。
 
-如用户已确认新增商业参数，可在顶层填写 `confirmed_business_terms` 字符串数组；自动任务不得自行填写未经用户或原文确认的值。
+如用户已确认新增商业参数，可在顶层填写 `confirmed_business_terms` 字符串数组；不得自行填写未经用户或原文确认的值。
 
 总价乘付款比例等可唯一验证的明显计算错误由脚本自动识别，无需写入 `confirmed_business_terms`。例如原文同时存在“总价 88750 元”和“70%”，将错误的 `65125元` 改为 `62125元`属于算术纠错。
 
@@ -126,11 +126,24 @@ python3 scripts/word_redline.py preflight < '/tmp/contract-redline-ops.json'
 
 - 默认起始时间为执行 `apply` 时的当前北京时间
 - 各处修订和批注按实际写入顺序使用依次递增、带自然浮动的时间戳
+- 按整秒检查本次新增记录：不得同秒重复，相邻标记至少间隔30秒；微秒不同不算通过
 - `replace_text` 对应的删除和插入属于两个修订标记，分别取得相邻时间戳
 - 短合同整体约 22 分 30 秒；中等合同约 33 分 45 秒；长合同约 45 分钟；极长或修订很多的合同约 56 分 15 秒
 - 不要把简单合同机械拉长到 45 分钟以上
 
 只有用户明确指定起始时间或要求更密集、更稀疏时，才填写 `start_time`、`time_step_seconds` 或兼容参数 `time_step_minutes`。
+
+禁止在写入后把自然间隔压缩到几秒、统一改成当前时间，或为消除未来标记而重排。自动生成的标记时间不代表实际逐条编辑耗时；未来标记单独报告，不得混同为时间格式错误或以压缩间隔消除。
+
+最终交付前以修订前副本为基线执行：
+
+```bash
+python3 scripts/word_redline.py verify --source '/path/to/contract.docx' --baseline '/tmp/review-source.docx' --require-natural-interval
+```
+
+要求 `timestamp_scope` 为 `new_records`，`timestamp_spacing_ok`、`timestamp_scope_timezone_ok`、`existing_timestamp_metadata_unchanged` 均为 true。`ok` 或 ZIP/XML 通过不能替代时间间隔校验。`apply` 还会在提交前核对实际写入时间与生成器时间逐一一致，失败不更新源文件。
+
+`verify --author '修订人' --require-natural-interval` 可用于已确认该作者全部记录均属于待核验批次的情形；同一作者还有历史记录时，优先使用 `--baseline`，不得改动历史时间以凑齐间隔。
 
 ## 支持的操作
 
@@ -169,7 +182,9 @@ python3 scripts/word_redline.py preflight < '/tmp/contract-redline-ops.json'
 ### 2. add_comment
 当某点需要依据、提醒或待用户确认，但不适合直接改正文时，使用批注。
 
-`auto_minimal` 下，批注只用于会实质改变核心权利义务的未知事实或待选方案，原则上不超过 40 字。不得批注不可抗力通知日、合同份数、签署日期、税号、账户空项或其他常规填表事项。
+`auto_minimal` 下，批注适用于有利于委托方但存在实质法律风险、应保留正文的条款，也适用于会实质改变核心权利义务的未知事实或待选方案。正文无需修改时，可以只提交 `add_comment`，不必配套正文修订。
+
+批注原则上不超过 40 字，说明风险的适用条件及后果，不写泛泛的“建议合法合规”或把决定外包为“请自行咨询律师”。已核实的风险应明确提示，未知事实应作条件限定；不因需要批注而将对方权利或委托方义务补入正文。不得批注不可抗力通知日、合同份数、签署日期、税号、账户空项或其他常规填表事项。
 
 ```json
 {
@@ -177,9 +192,12 @@ python3 scripts/word_redline.py preflight < '/tmp/contract-redline-ops.json'
   "locator": {
     "paragraph_index": 18
   },
-  "target_text": "全部损失",
-  "comment_text": "建议结合交易地位评估是否限制赔偿范围。",
-  "occurrence": 1
+  "target_text": "收到第三方款项后付款",
+  "comment_text": "如适用中小企业付款保护，本条可能无效，并有逾期利息风险。",
+  "occurrence": 1,
+  "risk_id": "R1",
+  "risk_category": "payment",
+  "necessity": "保留有利于委托方采购人的回款条件，同时提示特定企业规模条件下的条款效力和付款责任风险"
 }
 ```
 

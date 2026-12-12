@@ -55,7 +55,7 @@ def load_profile(*, required: bool = True) -> dict[str, str] | None:
     if not path.exists():
         if required:
             raise ProfileError(
-                "合同修订 Skill 尚未初始化。请先运行 profile_config.py init。"
+                "红线修订 Skill 尚未初始化。请先运行 profile_config.py init。"
             )
         return None
 
@@ -107,7 +107,7 @@ def write_profile(*, author: str, preferences: str, force: bool) -> dict[str, st
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="合同修订 Skill 用户配置")
+    parser = argparse.ArgumentParser(description="红线修订 Skill 用户配置")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     subparsers.add_parser("status", help="查看是否已经完成首次初始化")

@@ -1,0 +1,4 @@
+interface:
+  display_name: "细红线修订"
+  short_description: "按明确口径对非合同 Word 文档完成细颗粒原生 tracked changes 修订"
+  default_prompt: "使用 $fine-redline 按指定口径对这份 Word 文档进行细红线修订。"

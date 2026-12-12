@@ -353,7 +353,7 @@ class WordRedlineTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("不连续变化", result.stdout)
 
-    def test_auto_minimal_rejects_equivalent_full_paragraph_replace_text(self) -> None:
+    def test_auto_minimal_reports_high_coverage_without_rejection(self) -> None:
         source = self.make_docx(
             "等价整段合同.docx",
             "乙方承担拍摄制作交付义务",
@@ -375,10 +375,15 @@ class WordRedlineTests(unittest.TestCase):
                 ],
             }
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("等价整段重写", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        changes = payload["minimality_budget"]["paragraph_changes"]
+        self.assertGreaterEqual(changes[0]["original_coverage"], 0.7)
+        document_xml = ET.fromstring(self.read_part(source, "word/document.xml"))
+        visible = "".join(node.text or "" for node in document_xml.iter(f"{{{W_NS}}}t"))
+        self.assertEqual(visible, '项目成果验收合格后结算')
 
-    def test_auto_minimal_rejects_short_full_paragraph_replace_text(self) -> None:
+    def test_auto_minimal_allows_short_high_coverage_substitution(self) -> None:
         source = self.make_docx("短段重写合同.docx", "应付款。")
         result = self.apply_raw(
             {
@@ -397,10 +402,15 @@ class WordRedlineTests(unittest.TestCase):
                 ],
             }
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("等价整段重写", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        changes = payload["minimality_budget"]["paragraph_changes"]
+        self.assertGreaterEqual(changes[0]["original_coverage"], 0.7)
+        document_xml = ET.fromstring(self.read_part(source, "word/document.xml"))
+        visible = "".join(node.text or "" for node in document_xml.iter(f"{{{W_NS}}}t"))
+        self.assertEqual(visible, '须履约。')
 
-    def test_auto_minimal_rejects_insert_plus_delete_full_paragraph_rewrite(self) -> None:
+    def test_auto_minimal_allows_native_insert_delete_without_ratio_rejection(self) -> None:
         source = self.make_docx(
             "组合整段合同.docx",
             "乙方应按照甲方要求完成全部拍摄、制作及交付工作。",
@@ -431,10 +441,15 @@ class WordRedlineTests(unittest.TestCase):
                 ],
             }
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("组合后形成等价整段重写", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        changes = payload["minimality_budget"]["paragraph_changes"]
+        self.assertGreaterEqual(changes[0]["original_coverage"], 0.7)
+        document_xml = ET.fromstring(self.read_part(source, "word/document.xml"))
+        visible = "".join(node.text or "" for node in document_xml.iter(f"{{{W_NS}}}t"))
+        self.assertEqual(visible, '项目成果经甲方验收合格后，乙方方可申请结算。')
 
-    def test_auto_minimal_rejects_short_insert_plus_delete_rewrite(self) -> None:
+    def test_auto_minimal_allows_short_native_insert_delete(self) -> None:
         source = self.make_docx("短段组合重写合同.docx", "应付款。")
         result = self.apply_raw(
             {
@@ -462,10 +477,15 @@ class WordRedlineTests(unittest.TestCase):
                 ],
             }
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("组合后形成等价整段重写", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        changes = payload["minimality_budget"]["paragraph_changes"]
+        self.assertGreaterEqual(changes[0]["original_coverage"], 0.7)
+        document_xml = ET.fromstring(self.read_part(source, "word/document.xml"))
+        visible = "".join(node.text or "" for node in document_xml.iter(f"{{{W_NS}}}t"))
+        self.assertEqual(visible, '须履约。')
 
-    def test_auto_minimal_rejects_split_replace_text_whole_paragraph_rewrite(self) -> None:
+    def test_auto_minimal_allows_large_aggregate_atomic_changes(self) -> None:
         source = self.make_docx(
             "拆分整段合同.docx",
             "甲方应履行全部合同义务。",
@@ -497,8 +517,13 @@ class WordRedlineTests(unittest.TestCase):
                 ],
             }
         )
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn("组合后形成等价整段重写", result.stdout)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        payload = json.loads(result.stdout)
+        changes = payload["minimality_budget"]["paragraph_changes"]
+        self.assertGreaterEqual(changes[0]["original_coverage"], 0.7)
+        document_xml = ET.fromstring(self.read_part(source, "word/document.xml"))
+        visible = "".join(node.text or "" for node in document_xml.iter(f"{{{W_NS}}}t"))
+        self.assertEqual(visible, '乙方仅承担验收后的付款责任。')
 
     def test_interactive_cannot_be_used_for_atomic_plan(self) -> None:
         source = self.make_docx("错误降级合同.docx", "甲方应付款。")
@@ -756,6 +781,85 @@ class WordRedlineTests(unittest.TestCase):
         )
         self.assertEqual((timestamps[1] - timestamps[0]).total_seconds(), 96)
         self.assertEqual(payload["time_interval_seconds"], 120)
+
+    def rewrite_test_dates(self, path: Path, dates: list[str]) -> None:
+        with ZipFile(path) as archive:
+            entries = {info.filename: archive.read(info.filename) for info in archive.infolist()}
+        root = ET.fromstring(entries["word/document.xml"])
+        nodes = root.findall(f".//{{{W_NS}}}ins") + root.findall(f".//{{{W_NS}}}del")
+        self.assertEqual(len(nodes), len(dates))
+        for node, date in zip(nodes, dates):
+            node.set(f"{{{W_NS}}}date", date)
+        entries["word/document.xml"] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        with ZipFile(path, "w") as archive:
+            for name, content in entries.items():
+                archive.writestr(name, content)
+
+    def two_timestamp_plan(self, source: Path) -> dict:
+        return {
+            "source": str(source),
+            "operations": [
+                {"type": "insert_after", "locator": {"paragraph_index": 1}, "anchor_text": "甲方", "text": "应当"},
+                {"type": "insert_after", "locator": {"paragraph_index": 1}, "anchor_text": "付款", "text": "并留存凭证"},
+            ],
+        }
+
+    def test_strict_timestamp_check_rejects_microsecond_only_differences(self) -> None:
+        source = self.make_docx("压缩时间合同.docx", "甲方付款。")
+        baseline = self.root / "baseline.docx"
+        baseline.write_bytes(source.read_bytes())
+        result = self.apply(self.two_timestamp_plan(source))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.rewrite_test_dates(source, ["2026-10-15T21:00:00.100000+08:00", "2026-10-15T21:00:00.900000+08:00"])
+        checked = self.command("verify", "--source", str(source), "--baseline", str(baseline))
+        self.assertEqual(checked["timestamp_scope"], "new_records")
+        self.assertEqual(checked["timestamp_second_collision_count"], 1)
+        self.assertFalse(checked["timestamp_spacing_ok"])
+        strict = subprocess.run(["python3", str(SCRIPT), "verify", "--source", str(source), "--baseline", str(baseline), "--require-natural-interval"], capture_output=True, text=True, env=self.env)
+        self.assertNotEqual(strict.returncode, 0, strict.stdout)
+        self.assertIn("自然间隔", strict.stdout)
+
+    def test_strict_timestamp_check_rejects_unique_but_compressed_seconds(self) -> None:
+        source = self.make_docx("间隔不足合同.docx", "甲方付款。")
+        result = self.apply(self.two_timestamp_plan(source))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.rewrite_test_dates(source, ["2026-10-15T21:00:00+08:00", "2026-10-15T21:00:01+08:00"])
+        checked = self.command("verify", "--source", str(source), "--author", "测试修订人")
+        self.assertEqual(checked["timestamp_second_collision_count"], 0)
+        self.assertEqual(checked["timestamp_min_gap_seconds"], 1)
+        self.assertFalse(checked["timestamp_spacing_ok"])
+
+    def test_timestamp_baseline_preserves_legacy_duplicates_and_timezone(self) -> None:
+        source = self.make_docx("既有时间合同.docx", "甲方付款。")
+        document = Document(source)
+        document.add_paragraph("双方核对结算单。")
+        document.save(source)
+        result = self.apply(self.two_timestamp_plan(source))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.rewrite_test_dates(source, ["2026-08-01T09:00:00Z"] * 2)
+        baseline = self.root / "baseline.docx"
+        baseline.write_bytes(source.read_bytes())
+        result = self.apply({"source": str(source), "operations": [
+            {"type": "insert_after", "locator": {"paragraph_index": 2}, "anchor_text": "双方", "text": "应当"},
+            {"type": "add_comment", "locator": {"paragraph_index": 2}, "target_text": "结算单", "comment_text": "请确认实际结算条件。"},
+        ]})
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        checked = self.command("verify", "--source", str(source), "--baseline", str(baseline), "--require-natural-interval")
+        self.assertEqual(checked["timestamp_scope_records"], 2)
+        self.assertTrue(checked["timestamp_spacing_ok"])
+        self.assertTrue(checked["existing_timestamp_metadata_unchanged"])
+        self.assertFalse(checked["timezone_ok"])
+
+    def test_timestamp_baseline_detects_rewriting_existing_dates(self) -> None:
+        source = self.make_docx("旧记录保护合同.docx", "甲方付款。")
+        result = self.apply(self.two_timestamp_plan(source))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        baseline = self.root / "baseline.docx"
+        baseline.write_bytes(source.read_bytes())
+        self.rewrite_test_dates(source, ["2026-08-01T09:00:00+08:00", "2026-08-01T09:01:00+08:00"])
+        checked = self.command("verify", "--source", str(source), "--baseline", str(baseline))
+        self.assertEqual(checked["timestamp_scope_records"], 0)
+        self.assertFalse(checked["existing_timestamp_metadata_unchanged"])
 
     def test_default_review_durations_are_reduced_by_25_percent(self) -> None:
         code = (
@@ -1076,6 +1180,41 @@ class WordRedlineTests(unittest.TestCase):
         self.assertTrue(verified["comment_links_ok"])
         self.assertTrue(verified["zip_integrity_ok"])
         self.assertTrue(verified["xml_integrity_ok"])
+
+    def test_verify_accepts_existing_point_comment(self) -> None:
+        source = self.make_docx("点批注.docx", "甲方应付款。")
+        result = self.apply(
+            {
+                "source": str(source),
+                "operations": [
+                    {
+                        "type": "add_comment",
+                        "locator": {"paragraph_index": 1},
+                        "target_text": "付款",
+                        "comment_text": "核对付款条件。",
+                    }
+                ],
+            }
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+        with ZipFile(source) as archive:
+            entries = {name: archive.read(name) for name in archive.namelist()}
+        root = ET.fromstring(entries["word/document.xml"])
+        for tag in ("commentRangeStart", "commentRangeEnd"):
+            for node in root.findall(f".//{{{W_NS}}}{tag}"):
+                for parent in root.iter():
+                    if node in parent:
+                        parent.remove(node)
+                        break
+        entries["word/document.xml"] = ET.tostring(root, encoding="utf-8", xml_declaration=True)
+        with ZipFile(source, "w") as archive:
+            for name, data in entries.items():
+                archive.writestr(name, data)
+
+        verified = self.command("verify", "--source", str(source))
+        self.assertEqual(verified["comments"], 1)
+        self.assertTrue(verified["comment_links_ok"])
 
     def test_light_review_records_density_without_mechanical_rejection(self) -> None:
         source = self.make_multi_paragraph_docx("轻量合同.docx", 10)
@@ -1551,7 +1690,7 @@ class WordRedlineTests(unittest.TestCase):
         )
         skill = (SKILL_ROOT / "SKILL.md").read_text(encoding="utf-8")
 
-        self.assertIn("总则、服务范围、具体义务和责任条款", framework)
+        self.assertIn("总则、服务范围、具体义务、责任条款和附件", framework)
         self.assertIn("上位和同义表述", framework)
         self.assertIn("反向吞没修改的关联条款", skill)
 
@@ -1560,10 +1699,10 @@ class WordRedlineTests(unittest.TestCase):
             encoding="utf-8"
         )
 
-        self.assertIn("用户明确指定强势、平等或弱势尺度", scale)
-        self.assertIn("不视为指定尺度", scale)
+        self.assertIn("本次指令明确指定强势、平等或弱势尺度", scale)
+        self.assertIn("先询问用户并等待答复", scale)
         self.assertIn("政府部门、事业单位或明显强势的大型机构", scale)
-        self.assertIn("无法从用户说明和合同文本判断的，按强势尺度", scale)
+        self.assertIn("不得因为用户代表甲方、乙方或其他一方，就推定尺度", scale)
 
     def test_review_level_sediment_is_removed(self) -> None:
         checked_paths = [
